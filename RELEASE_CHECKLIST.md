@@ -1,4 +1,4 @@
-# Aqua Voice 1.1.0 release checks
+# Aqua Voice 1.1.1 release checks
 
 ## Automated coverage
 

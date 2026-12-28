@@ -147,10 +147,15 @@ esac""")
         script(cls.tools / "pw-dump", """echo '[{"type":"PipeWire:Interface:Node","info":{"props":{"media.class":"Audio/Source","node.name":"usb-mic"}}}]'""")
         script(cls.tools / "hyprctl", """
 case "$1" in
-activewindow) echo '{"address":"0x1","class":"foot"}';;
+activewindow) if [[ -f "$HOME/focus" ]]; then cat "$HOME/focus"; exit; fi
+echo '{"address":"0x1","class":"foot"}';;
 getoption) echo 'str: altwin:swap_alt_win,ctrl:nocaps';;
-dispatch) echo "$2" >> "$HOME/paste";;
+dispatch) echo "$2" >> "$HOME/paste"; [[ ! -e "$HOME/rejected" ]] || exit 7; echo ok;;
 esac""")
+        script(cls.tools / "wl-paste", """
+if [[ -f "$HOME/stale" ]]; then echo old; exit; fi
+if [[ -f "$HOME/delay" && ! -e "$HOME/read" ]]; then : > "$HOME/read"; exit 1; fi
+cat "$HOME/clipboard" """)
         script(cls.tools / "wl-copy", 'cat > "$HOME/clipboard"')
 
     def setUp(self):
@@ -215,7 +220,8 @@ esac""")
         result = self.wait(lambda s: s["phase"] == "complete" and s["history"])
         self.assertEqual(result["latestTranscript"], "Hello 世界")
         self.assertEqual(result["completion"], "Pasted")
-        self.assertIn("Insert", (self.home / "paste").read_text())
+        self.assertEqual((self.home / "paste").read_text().count("o.universal_paste()"), 1)
+        self.assertIn('w.address=="0x1"', (self.home / "paste").read_text())
         self.assertIn("--target\nusb-mic", (self.home / "recorder").read_text())
         self.assertIn(("/", "Bearer test-only"), self.server.auth)
         self.assertEqual([len(p) for p in self.server.packets], [3208, 108])
@@ -346,3 +352,32 @@ esac""")
         self.assertEqual((self.home/"input").read_text(),"aquavoice://token=TestOnly/")
         self.assertEqual((self.home/"argv").read_text().splitlines(),["--auth","callback-stdin"])
         self.assertNotIn("TestOnly",run.stdout+run.stderr)
+
+    def test_focus_and_clipboard(self):
+        self.start()
+        self.server.mode = "delayed"
+        self.call("trigger", "start")
+        time.sleep(.2)
+        self.call("trigger", "stop")
+        self.wait(lambda s:s["stage"]=="waiting-ready")
+        time.sleep(.1)
+        (self.home / "focus").write_text('{"class":"helium","address":"0x2"}')
+        self.wait(lambda s:s["completion"]=="Copied")
+        self.assertFalse((self.home / "paste").exists())
+        self.assertEqual((self.home / "clipboard").read_text(), "Hello 世界")
+
+        (self.home / "stale").touch()
+        self.call("trigger","paste-last")
+        self.wait(lambda s:s["completion"]=="Text ready in Aqua")
+        self.assertFalse((self.home / "paste").exists())
+        (self.home / "stale").unlink()
+
+        (self.home / "delay").touch()
+        self.call("trigger","paste-last")
+        self.wait(lambda s:s["completion"]=="Pasted")
+        self.assertIn('w.address=="0x2"', (self.home / "paste").read_text())
+        self.assertTrue((self.home / "read").exists())
+        (self.home / "rejected").touch()
+        self.call("trigger","paste-last")
+        self.wait(lambda s:s["completion"]=="Copied")
+        self.assertEqual(len((self.home / "paste").read_text().splitlines()),2)

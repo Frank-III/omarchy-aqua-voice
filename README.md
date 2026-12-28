@@ -13,7 +13,7 @@ Voice dictation with a native Omarchy panel, a floating recording overlay, and a
 
 </details>
 
-## Backend 1.1.0
+## Backend 1.1.1
 
 The resident service and its control client are native Blood executables built from the same source. Blood owns the session lifecycle, hotkeys, audio framing, timeouts, recovery decisions and final delivery. A C adapter uses GLib and libsoup 3 for Linux I/O and verified WebSocket connections. The same native binary handles desktop commands, settings, authentication, history and HTTP recovery. No Bun, Node.js or Electron installation is required.
 
@@ -23,7 +23,7 @@ The resident service and its control client are native Blood executables built f
 
 Requires Omarchy with Lua Hyprland bindings, PipeWire, and a working Secret Service keyring.
 
-Install [Blood 0.0.20](https://github.com/anomalyco/blood/releases/tag/v0.0.20) for compilation. The compiler is pre-alpha and newer versions may change syntax. Required Arch packages include `libsoup3`, `glib-networking`, `base-devel`, `glib2-devel`, `pkgconf`, `jq`, `wl-clipboard`, `wtype`, `pipewire-audio`, `libsecret`, and `xdg-utils`.
+Install [Blood 0.0.20](https://github.com/anomalyco/blood/releases/tag/v0.0.20) for compilation. The compiler is pre-alpha and newer versions may change syntax. Required Arch packages include `libsoup3`, `glib-networking`, `base-devel`, `glib2-devel`, `pkgconf`, `jq`, `wl-clipboard`, `pipewire-audio`, `libsecret`, and `xdg-utils`.
 
 Run:
 
@@ -41,6 +41,8 @@ Terminal alternative: `bash ~/.config/omarchy/plugins/frankmi.aqua-voice/install
 2. Sign in under **Account**.
 3. Choose your microphone and shortcut under **Settings**.
 4. Double-tap to record; tap once to finish and paste. **Escape** cancels.
+
+Aqua targets the focused window when you stop recording. If you change windows while the transcript is being prepared, Aqua leaves the text on the clipboard. Use Super+V to paste it. If the clipboard cannot be confirmed, the transcript remains available in the Aqua panel.
 
 The panel also has start/finish buttons. The microphone picker affects Aqua only; **System default** follows your desktop input. **Dictionary** manages words, replacements, and writing instructions; **History** keeps your last 20 dictations.
 

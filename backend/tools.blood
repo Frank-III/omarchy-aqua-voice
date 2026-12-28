@@ -288,31 +288,71 @@ priv fn begin() -> str needs { Desktop } fails { Failure } {
         microphone:(if (.microphoneTarget//"")=="" then "PipeWire default" else .microphoneTarget end),
         is_trial:false,transcription_model:(.transcriptionModel//"avalon-v1.1"),privacy_mode:(.privacyMode==true),
         skip_llm:(.skipLlm==true),casual_messaging:(.casualMessaging==true),streaming:true,audio_format:"pcm_s16le",
-        metadata:{client:"linux",location:"omarchy",version:"1.1.0",activation_mode:"hands_free",dictation_experience:"real_time"}}
+        metadata:{client:"linux",location:"omarchy",version:"1.1.1",activation_mode:"hands_free",dictation_experience:"real_time"}}
         + (if .fastLLMModel then {fast_llm_model:.fastLLMModel} else {} end)"#)?
     let payload = jq("[$start,$app]",".[0]+{context:{app:.[1]}}")?
     let mic = quote(text(parse(cfg)?,"microphoneTarget"))
     "{\"token\":$token,\"microphoneTarget\":$mic,\"target\":$app,\"terminal\":${terminal(target)},\"start\":$payload}"
 }
-priv fn paste(input: str) -> str needs { Desktop } fails { Failure } {
+priv fn focus_address() -> str needs { Desktop } {
+    for attempt in 0..4 {
+        if attempt > 0 { Desktop.sleep(40) }
+        let address = text(window(),"address")
+        if address != "" { return address }
+    }
+    ""
+}
+priv fn valid_address(address: str) -> bool {
+    if !address.starts_with("0x") || address.len() <= 2 || address.len() > 18 { return false }
+    for i in 2..address.len() {
+        let c = address.byte(i)
+        if !(c >= 48 && c <= 57 || c >= 97 && c <= 102 || c >= 65 && c <= 70) { return false }
+    }
+    true
+}
+priv fn paste(input: str) -> str needs { Desktop, IO } fails { Failure } {
     let data = parse(input)?
     let value = text(data,"text")
     if value == "" { return "No text returned" }
-    let target = window()
-    if Desktop.op("run","wl-copy --type text/plain;charset=utf-8",value)<0 { return "Text ready in Aqua" }
-    if yes(data,"copy") || target.is_null() { return "Copied" }
-    Desktop.sleep(100)
-    if text(target,"address") != text(window(),"address") { return "Copied" }
-    let term = terminal(target)
-    let mods = if term { "SHIFT" } else { "CTRL" }
-    let key = if term { "Insert" } else { "V" }
-    let cmd = "hyprctl dispatch 'hl.dsp.send_key_state({ mods = \"$mods\", key = \"$key\", state = "
-    if Desktop.op("run","${cmd}\"down\" })'","")==0 {
-        Desktop.sleep(50)
-        if Desktop.op("run","${cmd}\"up\" })'","")==0 { return "Pasted" }
+    let start = IO.now()
+    let copy = yes(data,"copy")
+    let target = text(data,"focus")
+    if target == "" && !copy { target = focus_address() }
+    if Desktop.op("run","wl-copy --type text/plain;charset=utf-8",value)<0 {
+        IO.trace("clipboard-failed",IO.now()-start)
+        return "Text ready in Aqua"
     }
-    let fallback = if term { "wtype -M shift -k Insert -m shift -p VoidSymbol" } else { "wtype -M ctrl -k v -m ctrl -p VoidSymbol" }
-    if Desktop.op("run",fallback,"")==0 { "Pasted" } else { "Copied" }
+    if copy { return "Copied" }
+    if !valid_address(target) {
+        IO.trace("paste-no-focus",IO.now()-start)
+        return "Copied"
+    }
+
+    // Verify the exact bytes before sending keys. Never repeat a paste shortcut.
+    Desktop.sleep(150)
+    let ready = for attempt in 0..5 {
+        if attempt > 0 { Desktop.sleep(40) }
+        if (run("timeout 0.3 wl-paste --no-newline --type text/plain;charset=utf-8","") ?? "") == value {
+            break true
+        }
+    } else { false }
+    if !ready {
+        IO.trace("clipboard-unconfirmed",IO.now()-start)
+        return "Text ready in Aqua"
+    }
+    if focus_address() != target {
+        IO.trace("paste-focus-changed",IO.now()-start)
+        return "Copied"
+    }
+    // Hyprland checks focus again in the same dispatch as the Super+V action.
+    // Only the validated hex address enters Lua. The transcript stays on stdin.
+    let cmd = "hyprctl dispatch 'function() local w=hl.get_active_window() assert(w and w.address==\"$target\",\"focus changed\") o.universal_paste() end'"
+    if (run(cmd,"") ?? "").trim() != "ok" {
+        IO.trace("paste-dispatch-failed",IO.now()-start)
+        return "Copied"
+    }
+    IO.trace("paste-dispatched",IO.now()-start)
+    "Pasted"
 }
 priv fn wav(pcm: [u8]) -> std.bytes.Bytes {
     let out = std.bytes.Bytes.with_capacity(44+pcm.len())
@@ -488,6 +528,7 @@ priv fn utility(args: Vec<str>) -> str needs { Desktop, IO, std.sys.Stdio } fail
         return "{\"ok\":true,\"settings\":${public_settings()?},\"history\":${history()?}}"
     }
     if group == "--worker" {
+        if action == "focus" { return "{\"address\":${quote(focus_address())}}" }
         if action == "devices" { return devices()? }
         if action == "snapshot" { return snapshot()? }
         if action == "begin" { return begin()? }

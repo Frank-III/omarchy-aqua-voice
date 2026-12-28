@@ -86,6 +86,8 @@ priv struct State {
     live: str = ""
     latest: str = ""
     target: str = ""
+    focus: str = ""
+    focusing: bool = false
     terminal: bool = false
     snapshot: std.json.Value = .Null
     devices: std.json.Value = .Null
@@ -132,7 +134,7 @@ priv fn status(s: State, ok: bool, now: u64) -> str {
     let retries: u64 = if s.retry == "" { 0 } else { 1 }
     let recording = s.phase == "recording"
     let processing = s.phase == "processing"
-    let out = "{\"ok\":$ok,\"version\":\"1.1.0\",\"phase\":${quote(s.phase)},\"stage\":${quote(s.stage)}"
+    let out = "{\"ok\":$ok,\"version\":\"1.1.1\",\"phase\":${quote(s.phase)},\"stage\":${quote(s.stage)}"
     out.push(",\"recording\":$recording,\"processing\":$processing,\"processingMs\":$elapsed,\"retryCount\":$retries")
     out.push(",\"lastLatencyMs\":${s.latency},\"lastAudioMs\":${s.duration},\"connected\":${s.connected}")
     out.push(",\"hotkeyReady\":${s.hotkey_ready},\"hotkeyTaps\":${s.taps},\"hotkeyDisplay\":${quote(text(hotkey,"display"))}")
@@ -181,6 +183,8 @@ priv fn reset(mut s: State) needs { IO } {
     s.chunks = 0
     s.deadline = 0
     s.stopped = 0
+    s.focus = ""
+    s.focusing = false
     s.manual = false
     s.copy = false
 }
@@ -275,7 +279,9 @@ priv fn drained(mut s: State) needs { IO } {
 priv fn deliver(mut s: State) needs { IO } {
     s.stage = "delivering"
     s.deadline = IO.now()+5000
-    IO.task(s.id,"deliver","{\"text\":${quote(s.live)},\"copy\":${s.copy}}")
+    let copy = s.copy || (!s.manual && s.focus == "")
+    if copy && !s.copy { IO.trace("paste-no-focus",IO.now()-s.stopped) }
+    IO.task(s.id,"deliver","{\"text\":${quote(s.live)},\"copy\":$copy,\"focus\":${quote(s.focus)}}")
 }
 priv fn claim(mut s: State, value: str) needs { IO } {
     s.live = value.clone()
@@ -284,7 +290,7 @@ priv fn claim(mut s: State, value: str) needs { IO } {
     IO.trace("transcript-final",s.latency)
     s.stage = "releasing"
     s.deadline = IO.now()+700
-    if s.held.len() == 0 { deliver(mut s) }
+    if s.held.len() == 0 && !s.focusing { deliver(mut s) }
 }
 priv fn delivered(mut s: State, label: str) needs { IO } {
     if !s.manual {
@@ -361,6 +367,8 @@ priv fn command(mut s: State, cmd: str, now: u64) -> bool needs { IO } {
             s.stage = "draining"
             s.deadline = now+1500
             s.stopped = now
+            s.focusing = true
+            IO.task(s.id,"focus","")
             IO.stop()
         }
         return true
@@ -413,11 +421,11 @@ priv fn poll(mut s: State, now: u64) needs { IO } {
             problem(mut s,"Microphone produced no audio. Check the selected input in Settings.")
         } else if !s.ready && now >= s.started+10000 { lost(mut s) }
     }
-    if s.stage == "releasing" && s.held.len() == 0 { deliver(mut s) }
+    if s.stage == "releasing" && !s.focusing && s.held.len() == 0 { deliver(mut s) }
     if s.deadline == 0 || now < s.deadline { return }
     if s.stage == "waiting-ready" || s.stage == "finalizing" { recover(mut s) }
     else if s.stage == "releasing" { deliver(mut s) }
-    else if s.stage == "delivering" { delivered(mut s,"Text ready in Aqua") }
+    else if s.stage == "delivering" { IO.trace("paste-timeout",0); delivered(mut s,"Text ready in Aqua") }
     else if s.stage == "recovering" { problem(mut s,"Aqua recovery timed out") }
     else if s.stage == "draining" { problem(mut s,"Microphone did not stop") }
     else { reset(mut s) }
@@ -466,7 +474,10 @@ priv fn handle(mut s: State, kind: str, data: [u8], now: u64) needs { IO } {
     }
     if kind == "sync" || kind == "changed" { IO.task(0,"snapshot",""); return }
     let obj = std.json.Value.parse_bytes(data) ?? .Null
-    if kind == "snapshot" && obj.is_object() {
+    if kind == "focus" {
+        s.focusing = false
+        s.focus = text(obj,"address")
+    } else if kind == "snapshot" && obj.is_object() {
         if s.history.is_null() {
             s.history = field(obj,"history")
             s.latest = text(s.history.at(0) ?? .Null,"text")

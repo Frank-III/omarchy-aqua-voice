@@ -37,7 +37,7 @@ command -v pkg-config >/dev/null || { echo "Install pkgconf for the secure login
 pkg-config --exists gio-2.0 || { echo "Install GLib development headers (glib2-devel) for secure login" >&2; exit 1; }
 if ! "$STAGE_ONLY"; then
 [[ -f "$HOME/.config/hypr/bindings.lua" ]] || { echo "This plugin requires Omarchy with Lua Hyprland bindings (~/.config/hypr/bindings.lua)." >&2; exit 1; }
-for helper in jq wl-copy wtype pw-record pw-dump hyprctl omarchy-shell systemctl; do
+for helper in jq wl-copy wl-paste pw-record pw-dump hyprctl omarchy-shell systemctl; do
   command -v "$helper" >/dev/null || { echo "$helper is required" >&2; exit 1; }
 done
 for helper in secret-tool xdg-icon-resource xdg-mime xdg-open; do
