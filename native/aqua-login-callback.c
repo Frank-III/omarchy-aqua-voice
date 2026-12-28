@@ -54,13 +54,12 @@ static void open_uris(GApplication *app, GFile **files, gint count, const gchar 
     g_free(uri);
     return;
   }
-  gchar *runtime = g_build_filename(g_get_home_dir(), ".local", "lib", "aqua-voice", "runtime", NULL);
-  gchar *auth = g_build_filename(g_get_home_dir(), ".local", "lib", "aqua-voice", "aqua-auth.js", NULL);
+  gchar *auth = g_build_filename(g_get_home_dir(), ".local", "lib", "aqua-voice", "aqua-bridge", NULL);
   GError *error = NULL;
   GSubprocess *child = g_subprocess_new(G_SUBPROCESS_FLAGS_STDIN_PIPE |
       G_SUBPROCESS_FLAGS_STDOUT_SILENCE | G_SUBPROCESS_FLAGS_STDERR_SILENCE,
-      &error, runtime, auth, "callback-stdin", NULL);
-  g_free(runtime); g_free(auth);
+      &error, auth, "--auth", "callback-stdin", NULL);
+  g_free(auth);
   if (!child) {
     g_printerr("Could not start the Aqua login handler. Run setup again.\n");
     g_clear_error(&error); g_free(uri); return;

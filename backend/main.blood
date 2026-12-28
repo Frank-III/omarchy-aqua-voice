@@ -1,0 +1,551 @@
+namespace aqua
+
+priv extern service IO {
+    fn trace(event: [u8], ms: u64) = "aq_trace";
+    fn init() -> i32 = "aq_init";
+    fn client(cmd: [u8]) -> i32 = "aq_client";
+    fn now() -> u64 = "aq_now";
+    fn next() -> u64 = "aq_next";
+    fn id() -> u64 = "aq_id";
+    fn read(mut kind: [u8], mut data: [u8]) -> u64 = "aq_read";
+    fn reply(data: [u8]) = "aq_reply";
+    fn scan(key: u64) -> u64 = "aq_scan";
+    fn task(id: u64, name: [u8], data: [u8]) = "aq_task";
+    fn record(id: u64, target: [u8]) = "aq_record";
+    fn stop() = "aq_stop";
+    fn connect(id: u64, token: [u8]) = "aq_connect";
+    fn send(data: [u8], binary: i32) -> i32 = "aq_send";
+    fn disconnect(recover: i32) = "aq_disconnect";
+    fn reset() = "aq_reset";
+}
+
+priv fn field(obj: std.json.Value, key: str) -> std.json.Value {
+    obj.get(key) ?? .Null
+}
+priv fn text(obj: std.json.Value, key: str) -> str {
+    field(obj,key).as_str() ?? ""
+}
+priv fn yes(obj: std.json.Value, key: str) -> bool {
+    field(obj,key).as_bool() ?? false
+}
+priv fn num(obj: std.json.Value, key: str) -> u64 {
+    field(obj,key).as_u64() ?? 0
+}
+priv fn quote(s: str) -> str { std.json.encode(s) }
+
+priv fn display(doc: std.json.Value) -> str {
+    let parts = field(doc,"display_text_annotated")
+    if parts.is_array() {
+        let result = ""
+        for i in 0..parts.len() {
+            let part = parts.at(i) ?? .Null
+            if text(part,"type") != "deleted" { result.push(part.as_str() ?? text(part,"text")) }
+        }
+        return result
+    }
+    for key in ["display_text","raw_text","text"] {
+        let s = text(doc,key)
+        if !s.is_empty() { return s }
+    }
+    ""
+}
+
+priv fn frame(index: u64, pcm: [u8]) -> std.bytes.Bytes {
+    let b = std.bytes.Bytes.with_capacity(pcm.len()+8)
+    b.push_u16_be(256)
+    b.push_u16_be(index.to_u16())
+    b.push_u16_be(0)
+    b.push_u16_be(((pcm.len()+1023)/1024).to_u16())
+    b.push_bytes(pcm)
+    b
+}
+
+priv fn gesture(phase: str, gap: u64) -> str {
+    if phase == "recording" { return "stop" }
+    if phase == "processing" { return "ignore" }
+    if phase == "armed" && gap <= 650 { return "start" }
+    "arm"
+}
+
+test "annotated document preserves whitespace and omits deleted spans" {
+    let doc = std.json.Value.parse(r#"{"display_text_annotated":[" α ",{"type":"deleted","text":"no"},{"text":"你好"}]}"#) ?? .Null
+    assert display(doc) == " α 你好"
+}
+test "network byte order and frame length" {
+    let samples: Vec<u8> = Vec.filled(3200, 0)
+    let b = frame(258,samples)
+    assert b.len() == 3208
+    assert b.view_of()[2] == 1 && b.view_of()[3] == 2 && b.view_of()[7] == 4
+}
+
+priv struct State {
+    phase: str = "idle"
+    stage: str = ""
+    error: str = ""
+    completion: str = ""
+    live: str = ""
+    latest: str = ""
+    target: str = ""
+    terminal: bool = false
+    snapshot: std.json.Value = .Null
+    devices: std.json.Value = .Null
+    history: std.json.Value = .Null
+    mic_error: str = ""
+    held: Set<u8> = Set.new()
+    hotkey_ready: bool = false
+    taps: u64 = 0
+    last_key: u64 = 0
+    last_physical: u64 = 0
+    last_scan: u64 = 0
+    last_sync: u64 = 0
+    id: u64 = 1
+    started: u64 = 0
+    stopped: u64 = 0
+    duration: u64 = 0
+    latency: u64 = 0
+    deadline: u64 = 0
+    connected: bool = false
+    ready: bool = false
+    failed: bool = false
+    sent: bool = false
+    retry: str = ""
+    session: str = "null"
+    start_json: str = ""
+    language: str = "en"
+    audio: std.bytes.Bytes = std.bytes.Bytes.new()
+    offset: u64 = 0
+    chunks: u64 = 0
+    manual: bool = false
+    copy: bool = false
+}
+
+priv fn status(s: State, ok: bool, now: u64) -> str {
+    let settings = field(s.snapshot,"settings")
+    let hotkey = field(s.snapshot,"hotkey")
+    let target = text(settings,"microphoneTarget")
+    let mic = if target == "" { "System default" } else { "Selected microphone unavailable" }
+    for i in 0..s.devices.len() {
+        let device = s.devices.at(i) ?? .Null
+        if text(device,"value") == target { mic = text(device,"label") }
+    }
+    let elapsed = if s.phase == "processing" && s.stopped > 0 { now - s.stopped } else { 0 }
+    let retries: u64 = if s.retry == "" { 0 } else { 1 }
+    let recording = s.phase == "recording"
+    let processing = s.phase == "processing"
+    let out = "{\"ok\":$ok,\"version\":\"1.1.0\",\"phase\":${quote(s.phase)},\"stage\":${quote(s.stage)}"
+    out.push(",\"recording\":$recording,\"processing\":$processing,\"processingMs\":$elapsed,\"retryCount\":$retries")
+    out.push(",\"lastLatencyMs\":${s.latency},\"lastAudioMs\":${s.duration},\"connected\":${s.connected}")
+    out.push(",\"hotkeyReady\":${s.hotkey_ready},\"hotkeyTaps\":${s.taps},\"hotkeyDisplay\":${quote(text(hotkey,"display"))}")
+    out.push(",\"microphone\":${quote(mic)},\"microphones\":${s.devices.encode()},\"microphoneError\":${quote(s.mic_error)}")
+    out.push(",\"pasteWithShift\":${s.terminal},\"tokenPresent\":${yes(s.snapshot,"tokenPresent")},\"account\":${field(s.snapshot,"account").encode()}")
+    out.push(",\"latestTranscript\":${quote(s.latest)},\"liveText\":${quote(s.live)},\"history\":${s.history.encode()}")
+    out.push(",\"settings\":${settings.encode()},\"completion\":${quote(s.completion)},\"error\":${quote(s.error)}}")
+    out
+}
+
+priv fn matches(s: State) -> bool {
+    let mods = field(field(s.snapshot,"hotkey"),"modifiers").encode()
+    let swap = yes(s.snapshot,"swap")
+    let ctrl = s.held.contains(29) || s.held.contains(97) || (yes(s.snapshot,"caps") && s.held.contains(58))
+    let shift = s.held.contains(42) || s.held.contains(54)
+    let alt = s.held.contains(56) || s.held.contains(100)
+    let win = s.held.contains(125) || s.held.contains(126)
+    ctrl == mods.contains("CTRL") && shift == mods.contains("SHIFT")
+        && alt == mods.contains(if swap { "SUPER" } else { "ALT" })
+        && win == mods.contains(if swap { "ALT" } else { "SUPER" })
+}
+
+test "public status is valid JSON" {
+    let s = State {}
+    let obj = std.json.Value.parse(status(s,true,0)) ?? .Null
+    assert yes(obj,"ok") && text(obj,"phase") == "idle"
+}
+
+// A generation owns one recorder, transport and delivery. Never accept an
+// asynchronous result from before cancellation or a new recording.
+priv fn reset(mut s: State) needs { IO } {
+    IO.reset()
+    s.id += 1
+    s.phase = "idle"
+    s.stage = ""
+    s.error = ""
+    s.completion = ""
+    s.connected = false
+    s.ready = false
+    s.failed = false
+    s.sent = false
+    s.session = "null"
+    s.start_json = ""
+    s.audio = std.bytes.Bytes.new()
+    s.offset = 0
+    s.chunks = 0
+    s.deadline = 0
+    s.stopped = 0
+    s.manual = false
+    s.copy = false
+}
+priv fn cancel(mut s: State) needs { IO } {
+    if s.connected && s.retry == "" { let _ = IO.send(r#"{"type":"stop","canceled":true}"#,0) }
+    reset(mut s)
+}
+priv fn problem(mut s: State, reason: str) needs { IO } {
+    IO.trace("failure",IO.now()-s.started)
+    cancel(mut s)
+    s.phase = "error"
+    s.error = reason.clone()
+    s.deadline = IO.now()+2600
+}
+priv fn done(mut s: State, label: str) needs { IO } {
+    reset(mut s)
+    s.phase = "complete"
+    s.completion = label.clone()
+    s.deadline = IO.now()+1800
+}
+priv fn short_capture(duration: u64, bytes: u64) -> bool {
+    duration < 100 || (bytes == 0 && duration < 600)
+}
+priv fn recover(mut s: State) needs { IO } {
+    if s.retry != "" { return }
+    IO.disconnect(1)
+    s.connected = false
+    s.ready = false
+    if s.sent && s.session == "null" {
+        problem(mut s,"Aqua did not provide a session ID for recovery")
+        return
+    }
+    s.retry = if s.sent { "server_recovery" } else { "http" }
+    IO.trace("recovery-start",IO.now()-s.started)
+    s.stage = "recovering"
+    s.deadline = IO.now()+93000
+    let input = std.bytes.Bytes.new()
+    input.push_str("{\"stopSent\":${s.sent},\"sessionId\":${s.session},\"language\":${quote(s.language)}}\n")
+    if !s.sent { input.push_bytes(s.audio.view_of()) }
+    IO.task(s.id,"recover",input.view_of())
+    s.audio = std.bytes.Bytes.new()
+}
+priv fn lost(mut s: State) needs { IO } {
+    if s.failed || s.retry != "" || s.stage == "delivering" || s.stage == "releasing" { return }
+    s.ready = false
+    s.connected = false
+    s.failed = true
+    IO.disconnect(1)
+    if s.phase == "recording" { s.stage = "recording-for-recovery" }
+    if s.stage == "waiting-ready" || s.stage == "finalizing" { recover(mut s) }
+}
+priv fn flush(mut s: State, final: bool) needs { IO } {
+    if !s.ready { return }
+    while s.offset < s.audio.len() {
+        let size = std.num.min(3200,s.audio.len()-s.offset)
+        if !final && size < 3200 { break }
+        if s.chunks >= 65536 { lost(mut s); return }
+        let packet = frame(s.chunks,s.audio.view_range(s.offset,s.offset+size))
+        if IO.send(packet.view_of(),1) == 0 { lost(mut s); return }
+        s.chunks += 1
+        s.offset += size
+    }
+    if final && !s.sent {
+        s.stage = "finalizing"
+        if IO.send("{\"type\":\"stop_request\",\"total_audio_chunks\":${s.chunks}}",0) == 0 {
+            lost(mut s)
+            return
+        }
+        s.sent = true
+        s.deadline = IO.now()+15000+1000*(s.duration/60000)
+        s.audio = std.bytes.Bytes.new()
+    }
+}
+priv fn drained(mut s: State) needs { IO } {
+    if s.phase == "recording" {
+        problem(mut s,"Microphone capture stopped unexpectedly. Check your input device.")
+        return
+    }
+    if s.stage != "draining" { return }
+    if short_capture(s.duration,s.audio.len()) {
+        cancel(mut s)
+        done(mut s,"Too short")
+    } else if s.audio.is_empty() {
+        problem(mut s,"No microphone audio was captured. Check your input in Settings.")
+    } else if s.failed { recover(mut s) }
+    else {
+        s.stage = "waiting-ready"
+        s.deadline = s.started+10000
+        flush(mut s,true)
+    }
+}
+priv fn deliver(mut s: State) needs { IO } {
+    s.stage = "delivering"
+    s.deadline = IO.now()+5000
+    IO.task(s.id,"deliver","{\"text\":${quote(s.live)},\"copy\":${s.copy}}")
+}
+priv fn claim(mut s: State, value: str) needs { IO } {
+    s.live = value.clone()
+    if value != "" { s.latest = value.clone() }
+    s.latency = IO.now()-s.stopped
+    IO.trace("transcript-final",s.latency)
+    s.stage = "releasing"
+    s.deadline = IO.now()+700
+    if s.held.len() == 0 { deliver(mut s) }
+}
+priv fn delivered(mut s: State, label: str) needs { IO } {
+    if !s.manual {
+        let t = quote(s.live)
+        if s.retry == "" {
+            let _ = IO.send("{\"type\":\"stop\",\"content\":$t,\"canceled\":false,\"mode\":\"hands_free\"}",0)
+        } else if s.session != "null" {
+            IO.task(0,"report","{\"sessionId\":${s.session},\"type\":${quote(s.retry)},\"text\":$t}")
+        }
+        if s.live != "" && !yes(field(s.snapshot,"settings"),"privacyMode") {
+            IO.task(0,"save","{\"text\":$t,\"audioMs\":${s.duration},\"latencyMs\":${s.latency},\"targetClass\":${quote(s.target)}}")
+        }
+    }
+    done(mut s,if label == "" { "Text ready in Aqua" } else { label.clone() })
+}
+priv fn message(mut s: State, obj: std.json.Value) needs { IO } {
+    if s.failed || s.retry != "" || s.stage == "delivering" || s.stage == "releasing" { return }
+    let kind = text(obj,"type")
+    if kind == "ready" && !s.ready {
+        IO.trace("connection-ready",IO.now()-s.started)
+        s.ready = true
+        if s.phase == "recording" { s.stage = "streaming" }
+        flush(mut s,s.stage == "waiting-ready")
+    } else if kind == "set_session_id" {
+        let id = field(obj,"session_id")
+        let value = id.as_str() ?? id.encode()
+        if value.len() > 0 && value.len() <= 32 {
+            for c in value.chars() { if c < 48 || c > 57 { return } }
+            s.session = id.encode()
+        }
+    } else if kind == "document_update" {
+        let result = display(obj)
+        if yes(obj,"final") && s.sent { claim(mut s,result) }
+        else { s.live = result.clone() }
+    } else if kind == "error" { problem(mut s,"Aqua realtime transcription failed") }
+}
+
+test "quick empty taps do not mask longer input failures" {
+    assert short_capture(119,0) && short_capture(156,0)
+    assert !short_capture(156,3200) && !short_capture(600,0)
+}
+test "shortcut starts only on second timely tap" {
+    assert gesture("armed",650) == "start"
+    assert gesture("armed",651) == "arm"
+    assert gesture("recording",1) == "stop"
+    assert gesture("processing",1) == "ignore"
+}
+
+priv fn command(mut s: State, cmd: str, now: u64) -> bool needs { IO } {
+    if cmd == "status" || cmd == "ping" { return true }
+    if cmd == "microphones" { IO.task(0,"devices",""); return true }
+    if cmd == "clear-history" { IO.task(0,"clear",""); return true }
+    if cmd == "arm" || cmd == "ignore" { return false }
+    if cmd == "cancel" { cancel(mut s); return true }
+    let action = if cmd == "tap" { gesture(s.phase,now-s.last_key) } else { cmd.clone() }
+    if action == "ignore" { return true }
+    if action == "arm" {
+        s.phase = "armed"
+        s.last_key = now
+        s.deadline = now+660
+        return true
+    }
+    if action == "stop" {
+        if s.phase != "recording" { return true }
+        s.duration = now-s.started
+        IO.trace("recording-stop",s.duration)
+        if s.stage == "preparing" && s.duration >= 600 {
+            problem(mut s,"Microphone was still starting. Try again.")
+        } else if s.duration < 100 || s.stage == "preparing" {
+            cancel(mut s)
+            done(mut s,"Too short")
+        } else {
+            s.phase = "processing"
+            s.stage = "draining"
+            s.deadline = now+1500
+            s.stopped = now
+            IO.stop()
+        }
+        return true
+    }
+    if s.phase == "recording" || s.phase == "processing" { return false }
+    if action == "start" {
+        reset(mut s)
+        s.retry = ""
+        s.live = ""
+        s.phase = "recording"
+        s.stage = "preparing"
+        s.started = now
+        IO.trace("recording-start",0)
+        IO.task(s.id,"begin","")
+        return true
+    }
+    if action == "paste-last" || action.starts_with("paste-history:") || action.starts_with("copy-history:") {
+        let value = s.latest.clone()
+        if action != "paste-last" {
+            value = ""
+            let parts = action.split(":")
+            if parts.len() != 2 || parts[1].len() != 36 { return false }
+            for i in 0..s.history.len() {
+                let item = s.history.at(i) ?? .Null
+                if text(item,"id") == parts[1] { value = text(item,"text") }
+            }
+        }
+        if value == "" { return false }
+        reset(mut s)
+        s.manual = true
+        s.copy = action.starts_with("copy-history:")
+        s.live = value.clone()
+        s.phase = "processing"
+        deliver(mut s)
+        return true
+    }
+    false
+}
+priv fn poll(mut s: State, now: u64) needs { IO } {
+    if s.last_scan == 0 || now >= s.last_scan+1000 {
+        s.last_scan = now
+        s.hotkey_ready = IO.scan(num(field(s.snapshot,"hotkey"),"keyCode")) > 0
+    }
+    if now >= s.last_sync+30000 && s.phase == "idle" {
+        s.last_sync = now
+        IO.task(0,"snapshot","")
+    }
+    if s.phase == "recording" {
+        if s.audio.is_empty() && now >= s.started+5000 {
+            problem(mut s,"Microphone produced no audio. Check the selected input in Settings.")
+        } else if !s.ready && now >= s.started+10000 { lost(mut s) }
+    }
+    if s.stage == "releasing" && s.held.len() == 0 { deliver(mut s) }
+    if s.deadline == 0 || now < s.deadline { return }
+    if s.stage == "waiting-ready" || s.stage == "finalizing" { recover(mut s) }
+    else if s.stage == "releasing" { deliver(mut s) }
+    else if s.stage == "delivering" { delivered(mut s,"Text ready in Aqua") }
+    else if s.stage == "recovering" { problem(mut s,"Aqua recovery timed out") }
+    else if s.stage == "draining" { problem(mut s,"Microphone did not stop") }
+    else { reset(mut s) }
+}
+priv fn handle(mut s: State, kind: str, data: [u8], now: u64) needs { IO } {
+    if kind == "tick" { return }
+    if kind == "command" {
+        let cmd = std.text.from_utf8_slice(data) ?? ""
+        let ok = command(mut s,cmd.trim(),now)
+        IO.reply(status(s,ok,now))
+        return
+    }
+    if kind == "key" && data.len() == 2 {
+        let code = data[0]
+        if data[1] == 0 { let _ = s.held.remove(code); return }
+        let _ = s.held.insert(code)
+        if code.to_u64() == num(field(s.snapshot,"hotkey"),"keyCode") && matches(s) {
+            if now >= s.last_physical+80 {
+                s.last_physical = now
+                s.taps += 1
+                let _ = command(mut s,"tap",now)
+            }
+        } else if code == 1 { cancel(mut s) }
+        return
+    }
+    if kind == "unplug" {
+        s.held = Set.new()
+        if s.phase == "armed" || s.phase == "recording" { cancel(mut s) }
+        return
+    }
+    if kind == "audio" {
+        if s.audio.len()+data.len() > 209715200 { problem(mut s,"Recording is too long"); return }
+        if s.audio.is_empty() { IO.trace("audio-first-chunk",now-s.started) }
+        s.audio.push_bytes(data)
+        flush(mut s,false)
+        return
+    }
+    if kind == "drained" { drained(mut s); return }
+    if kind == "disconnected" { lost(mut s); return }
+    if kind == "open" {
+        if !s.failed && s.retry == "" {
+            s.connected = true
+            if IO.send(s.start_json,0) == 0 { lost(mut s) }
+        }
+        return
+    }
+    if kind == "sync" || kind == "changed" { IO.task(0,"snapshot",""); return }
+    let obj = std.json.Value.parse_bytes(data) ?? .Null
+    if kind == "snapshot" && obj.is_object() {
+        if s.history.is_null() {
+            s.history = field(obj,"history")
+            s.latest = text(s.history.at(0) ?? .Null,"text")
+        }
+        if field(s.snapshot,"hotkey") != field(obj,"hotkey") { s.held = Set.new() }
+        s.snapshot = obj
+        s.last_scan = 0
+    } else if kind == "devices" {
+        if obj.is_array() { s.devices = obj; s.mic_error = "" }
+        else { s.mic_error = "Could not list microphones. Check PipeWire." }
+    } else if kind == "save" || kind == "clear" {
+        if obj.is_array() { s.history = obj }
+    } else if kind == "begin" {
+        let token = text(obj,"token")
+        if token == "" || token.contains("\n") || token.contains("\r") {
+            problem(mut s,"Unlock your login keyring or sign in through Aqua Voice → Account")
+            return
+        }
+        s.target = text(obj,"target")
+        s.terminal = yes(obj,"terminal")
+        let start = field(obj,"start")
+        s.start_json = start.encode()
+        s.language = text(start,"language_code")
+        s.stage = "connecting"
+        IO.record(s.id,text(obj,"microphoneTarget"))
+        IO.connect(s.id,token)
+    } else if kind == "message" { message(mut s,obj) }
+    else if kind == "recover" && s.stage == "recovering" {
+        if field(obj,"text").is_str() { claim(mut s,text(obj,"text")) }
+        else { problem(mut s,"Aqua could not recover this recording") }
+    } else if kind == "deliver" && s.stage == "delivering" { delivered(mut s,text(obj,"label")) }
+}
+
+test "shortcut respects swapped Alt and Super and rejects additional modifiers" {
+    let s = State {}
+    s.snapshot = std.json.Value.parse(r#"{"swap":true,"hotkey":{"modifiers":["SHIFT","SUPER"]}}"#) ?? .Null
+    let _ = s.held.insert(42)
+    let _ = s.held.insert(56)
+    assert matches(s)
+    let _ = s.held.insert(29)
+    assert !matches(s)
+}
+
+priv fn serve() -> u8 needs { IO } {
+    if IO.init() != 0 { return 1 }
+    let s = State {}
+    s.last_sync = IO.now()
+    IO.task(0,"snapshot","")
+    IO.task(0,"devices","")
+    IO.task(0,"sync","")
+    let kind: Vec<u8> = Vec.filled(32,0)
+    let data: Vec<u8> = []
+    loop {
+        let size = IO.next()
+        if IO.id() != 0 && IO.id() != s.id { continue }
+        data.resize_u8(size,0)
+        let len = IO.read(mut kind,mut data)
+        if len == 0 { return 1 }
+        let name = std.text.from_utf8_slice(kind[0..len]) ?? ""
+        let now = IO.now()
+        handle(mut s,name,data,now)
+        poll(mut s,now)
+    }
+}
+
+pub fn main() -> u8 needs { std.sys.Env, std.sys.Stdio } {
+    provide { IO, Desktop } {
+        let args = std.os.args()
+        if args.len() > 0 && args[0].starts_with("--") {
+            let out = utility(args) catch {
+                Failure {message} => {
+                    std.sys.Stdio.eprintln("{\"ok\":false,\"error\":${quote(message)}}")
+                    return 1
+                }
+            }
+            std.sys.Stdio.write_out("$out\n") catch { std.sys.IoError { .. } => return 1 }
+            return 0
+        }
+        if args.len() > 0 { return IO.client(args[0]).to_u8() }
+        serve()
+    }
+}

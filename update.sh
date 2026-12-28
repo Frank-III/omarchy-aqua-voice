@@ -11,10 +11,11 @@ if [[ -n $(git status --porcelain) ]]; then
   exit 1
 fi
 
-command -v bun >/dev/null || { echo "bun is required (install it with mise)" >&2; exit 1; }
+command -v blood >/dev/null || { echo "Blood 0.0.20 is required" >&2; exit 1; }
 command -v omarchy >/dev/null || { echo "omarchy is required" >&2; exit 1; }
 
-bun test
+(cd backend && blood test && blood check && blood lint)
+python -m unittest discover -s tests
 omarchy plugin validate .
 
 if [[ "$(realpath "$ROOT")" != "$(realpath -m "$PLUGIN_DIR")" ]]; then

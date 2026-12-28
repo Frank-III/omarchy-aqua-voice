@@ -13,13 +13,17 @@ Voice dictation with a native Omarchy panel, a floating recording overlay, and a
 
 </details>
 
+## Backend 1.1.0
+
+The resident service and its control client are native Blood executables built from the same source. Blood owns the session lifecycle, hotkeys, audio framing, timeouts, recovery decisions and final delivery. A C adapter uses GLib and libsoup 3 for Linux I/O and verified WebSocket connections. The same native binary handles desktop commands, settings, authentication, history and HTTP recovery. No Bun, Node.js or Electron installation is required.
+
 ## Install directly from Git
 
 **No marketplace listing is required.** Omarchy can install this plugin straight from its GitHub repository.
 
 Requires Omarchy with Lua Hyprland bindings, PipeWire, and a working Secret Service keyring.
 
-Install Bun with `mise use -g bun`. Required Arch packages: `base-devel`, `glib2-devel`, `pkgconf`, `jq`, `wl-clipboard`, `wtype`, `pipewire-audio`, `libsecret`, and `xdg-utils`.
+Install [Blood 0.0.20](https://github.com/anomalyco/blood/releases/tag/v0.0.20) for compilation. The compiler is pre-alpha and newer versions may change syntax. Required Arch packages include `libsoup3`, `glib-networking`, `base-devel`, `glib2-devel`, `pkgconf`, `jq`, `wl-clipboard`, `wtype`, `pipewire-audio`, `libsecret`, and `xdg-utils`.
 
 Run:
 
@@ -57,7 +61,7 @@ cd ~/.config/omarchy/plugins/frankmi.aqua-voice
 systemctl --user restart aqua-voice.service
 ```
 
-Rerun the installer if you remove the Bun version used at installation.
+The Blood compiler is only needed when installing or rebuilding.
 
 ## Remove
 
@@ -77,7 +81,8 @@ This leaves local settings/history, backend files in `~/.local/lib/aqua-voice`, 
 ```bash
 aqua-voice-control status
 journalctl --user -u aqua-voice.service -n 50 --no-pager
-bun test
+(cd backend && blood test && blood check && blood lint && blood build --release --opt z -o aqua)
+python -m unittest discover -s tests
 omarchy plugin validate .
 ```
 
@@ -86,3 +91,9 @@ omarchy plugin validate .
 Thanks to the [Aqua Voice team](https://aquavoice.com) for building Aqua Voice and providing protocol guidance and feedback that helped improve this community client.
 
 Aqua Voice branding belongs to Aqua Voice; the orb comes from [their website](https://aquavoice.com/images/icons/orb-128.png).
+
+## Compact release
+
+Run `./scripts/package.sh` from a Git checkout to build a versioned archive in `dist/`. It contains the QML plugin, icon, backend, helper sources, installer, desktop files and license. The installer compiles the daemon locally and uses the system’s Quickshell. No standalone JavaScript files or browser runtime are bundled. Screenshots, tests and development files stay in the repository.
+
+For a fresh manual installation, extract the archive into `~/.config/omarchy/plugins/` and enable `frankmi.aqua-voice` in Omarchy. Follow the same backend setup steps as above. Keep using Git updates for Git installations. Never unpack over a customized plugin.

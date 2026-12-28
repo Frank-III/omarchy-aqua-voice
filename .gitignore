@@ -9,3 +9,6 @@
 /account.json
 /history.json
 /settings.json
+
+/dist/
+__pycache__/

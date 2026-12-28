@@ -2,10 +2,10 @@
   "schemaVersion": 1,
   "id": "frankmi.aqua-voice",
   "name": "Aqua Voice",
-  "version": "1.0.5",
+  "version": "1.1.0",
   "author": "Frank M",
   "license": "MIT",
-  "description": "Omarchy-native Aqua Voice dictation with a realtime JavaScript backend and no Electron frontend.",
+  "description": "Omarchy-native Aqua Voice dictation with a native Blood backend and no Electron frontend.",
   "kinds": [
     "service",
     "bar-widget",

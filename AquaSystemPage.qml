@@ -63,7 +63,7 @@ Item {
         AquaInfoRow { width: parent.width; label: "Transport"; value: "WSS · binary PCM frames"; foreground: root.foreground; fontFamily: root.fontFamily }
         AquaInfoRow { width: parent.width; label: "Audio"; value: "16 kHz · mono · s16le"; foreground: root.foreground; fontFamily: root.fontFamily }
         AquaInfoRow { width: parent.width; label: "Version"; value: root.svc ? root.svc.backendVersion || "Unavailable" : "Unavailable"; foreground: root.foreground; fontFamily: root.fontFamily }
-        AquaInfoRow { width: parent.width; label: "Runtime"; value: "JavaScript · Bun"; foreground: root.foreground; fontFamily: root.fontFamily }
+        AquaInfoRow { width: parent.width; label: "Runtime"; value: "Blood · Native"; foreground: root.foreground; fontFamily: root.fontFamily }
       }
 
       AquaCard {

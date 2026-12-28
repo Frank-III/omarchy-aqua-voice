@@ -1,10 +1,10 @@
-# Aqua Voice 1.0.4 release checks
+# Aqua Voice 1.1.0 release checks
 
 ## Automated coverage
 
-Run `bun test`, `bash -n install.sh update.sh bin/aqua-voice-control`, `omarchy plugin validate .`, and `git diff --check`.
+Run `(cd backend && blood test && blood check && blood lint && blood build --release --opt z -o aqua)`, `python -m unittest discover -s tests`, `bash -n install.sh update.sh bin/aqua-voice-control`, `omarchy plugin validate .`, and `git diff --check`.
 
-Tests include a clean staged installation in an isolated home directory, compilation of the hotkey helper, desktop controls with Bun absent from PATH, default settings and realtime model, manifest/backend version agreement, final-delivery lifecycle, cancellation, exact transcript extraction, and personalization failure persistence. `install.sh --stage-only` installs files without starting services or changing the desktop; it is for packaging/tests, not normal interactive installation.
+Tests include a clean staged installation in an isolated home directory, compilation of the hotkey helper, desktop controls with no JavaScript runtime on PATH, default settings and realtime model, manifest/backend version agreement, final-delivery lifecycle, cancellation, exact transcript extraction, and personalization failure persistence. `install.sh --stage-only` installs files without starting services or changing the desktop; it is for packaging/tests, not normal interactive installation.
 
 ## Verified on the development Omarchy machine
 

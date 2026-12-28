@@ -1,0 +1,509 @@
+namespace aqua
+
+priv struct Failure { message: str }
+priv extern service Desktop {
+    fn worker() -> i32 = "aq_worker";
+    fn op(name: [u8], arg: [u8], input: [u8]) -> i64 = "aq_op";
+    fn copy(mut dst: [u8]) = "aq_copy";
+    fn sleep(ms: u64) = "aq_sleep";
+    fn http(method: [u8], url: [u8], token: [u8], body: [u8], lang: [u8], id: [u8]) -> i64 = "aq_http";
+}
+priv fn take_output(size: i64) -> str needs { Desktop } fails { Failure } {
+    if size == -2 { fail Failure { message:"Please sign in to Aqua again" } }
+    if size < 0 { fail Failure { message:"Aqua operation failed" } }
+    let bytes: Vec<u8> = Vec.filled(size.to_u64(),0)
+    Desktop.copy(mut bytes)
+    std.text.from_utf8(bytes) catch { std.Malformed { .. } => fail Failure { message:"Invalid UTF-8" } }
+}
+priv fn op(name: str, arg: str, input: str) -> str needs { Desktop } fails { Failure } {
+    take_output(Desktop.op(name,arg,input))?
+}
+priv fn run(cmd: str, input: str) -> str needs { Desktop } fails { Failure } {
+    op("run",cmd,input)?
+}
+priv fn env(name: str) -> str needs { Desktop } {
+    op("env",name,"") ?? ""
+}
+priv fn path(name: str) -> str needs { Desktop } {
+    let home = env("HOME")
+    let override = env("AQUA_${std.text.upper(name)}_PATH")
+    if override != "" { return override }
+    if name == "history" || name == "account" { return "$home/.local/state/aqua-voice/$name.json" }
+    if name == "legacy_settings" { return "$home/.config/Aqua Voice/settings.json" }
+    if name == "hypr_bindings" { return "$home/.config/hypr/bindings.lua" }
+    "$home/.config/aqua-voice/$name.json"
+}
+priv fn parse(data: str) -> std.json.Value fails { Failure } {
+    std.json.Value.parse(data) catch { std.json.Bad { .. } => fail Failure { message:"Invalid JSON" } }
+}
+priv fn load(name: str) -> str needs { Desktop } fails { Failure } {
+    let file = path(name)
+    if op("exists",file,"")? == "no" { return if name == "history" { "[]" } else { "{}" } }
+    let data = op("read",file,"")?
+    let obj = parse(data)?
+    if name == "history" && !obj.is_array() || name != "history" && !obj.is_object() {
+        fail Failure { message:"Invalid Aqua preferences" }
+    }
+    data
+}
+priv fn save(name: str, data: str) needs { Desktop } fails { Failure } {
+    let _ = parse(data)?
+    let _ = op("write",path(name),data)?
+}
+priv fn lock(name: str) needs { Desktop } fails { Failure } {
+    let _ = op("lock","${path(name)}.lock","")?
+}
+// Filters are fixed program text. Never interpolate input into a filter.
+priv fn jq(data: str, filter: str) -> str needs { Desktop } fails { Failure } {
+    let result = run("jq -ce '$filter'",data)?
+    result.trim()
+}
+priv fn keyring() -> str needs { Desktop } {
+    let value = run("timeout 2 secret-tool lookup service aqua-voice account default","") ?? ""
+    value.trim()
+}
+priv fn credential() -> str needs { Desktop } {
+    let token = env("AQUA_VOICE_TOKEN").trim()
+    if token != "" { return token }
+    let stored = keyring()
+    if stored != "" { return stored }
+    let config = parse(load("settings") ?? "{}") ?? .Null
+    text(config,"token").trim()
+}
+priv struct Request { method: str, url: str, body: str = "" }
+priv fn request(req: Request, token: str) -> str needs { Desktop } fails { Failure } {
+    if token == "" { fail Failure {message:"Sign in to Aqua Voice first"} }
+    take_output(Desktop.http(req.method,req.url,token,req.body,"",""))?
+}
+priv fn account() -> str needs { Desktop } fails { Failure } {
+    jq(load("account")?,r#"{email:(.email//""),name:(.name//""),plan:(.plan//""),validatedAt:(.validatedAt//"")}"#)?
+}
+priv fn callback(value: str) -> str needs { Desktop } fails { Failure } {
+    let prefix = "aquavoice://token="
+    if !value.starts_with(prefix) { fail Failure {message:"Invalid Aqua callback URL"} }
+    let end = if value.ends_with("/") { value.len()-1 } else { value.len() }
+    let token = op("decode",value[prefix.len()..end].clone(),"")?
+    if token == "" || token.len()>8192 { fail Failure {message:"Invalid Aqua token"} }
+    for c in token.chars() { if c<=32 || c>=127 { fail Failure {message:"Invalid Aqua token"} } }
+    token
+}
+priv fn restart() needs { Desktop } fails { Failure } {
+    if Desktop.op("run","systemctl --user restart aqua-voice.service","") < 0 {
+        fail Failure {message:"Login state changed but the backend could not restart"}
+    }
+}
+priv fn auth(action: str, input: str) -> str needs { Desktop } fails { Failure } {
+    if action == "login" {
+        let handler = run("timeout 3 xdg-mime query default x-scheme-handler/aquavoice","") ?? ""
+        if handler.trim() != "io.github.FrankIII.AquaVoice.Login.desktop" {
+            fail Failure {message:"Aqua login links are not assigned to this client"}
+        }
+        if Desktop.op("run","./aqua-voice-callback --prepare-login","") < 0 {
+            fail Failure {message:"Secure desktop login is unavailable. Check xdg-desktop-portal."}
+        }
+        if Desktop.op("run","xdg-open https://aquavoice.com/sign-in?origin=desktop","") < 0 {
+            fail Failure {message:"Could not open the browser"}
+        }
+        return r#"{"ok":true,"opened":true}"#
+    }
+    let stored = keyring()
+    let config = load("settings")?
+    let legacy = text(parse(config)?,"token")
+    if action == "status" {
+        let storage = if stored != "" { "Secret Service" } else if legacy != "" { "Legacy settings" } else { "None" }
+        let connected = stored != "" || legacy != "" || env("AQUA_VOICE_TOKEN") != ""
+        return "{\"ok\":true,\"connected\":$connected,\"storage\":${quote(storage)},\"account\":${account()?}}"
+    }
+    if action == "logout" {
+        if env("AQUA_VOICE_TOKEN") != "" || Desktop.op("run","secret-tool clear service aqua-voice account default","") < 0 {
+            fail Failure {message:"Could not clear Aqua login. Unlock the keyring and try again."}
+        }
+        lock("settings")?
+        save("settings",jq(load("settings")?,"del(.token)")?)?
+        save("account","{}")?
+        restart()?
+        return r#"{"ok":true,"connected":false}"#
+    }
+    let imported = action == "import-existing"
+    let source = if imported { op("read",path("legacy_settings"),"")? } else { config.clone() }
+    let original = parse(source)?
+    if !original.is_object() { fail Failure {message:"Invalid Aqua settings"} }
+    let token = if stored != "" { stored.clone() } else { text(original,"token").trim() }
+    if action == "callback-stdin" { token = callback(input.trim())? }
+    else if action == "refresh" { token = credential() }
+    else if action == "migrate" && token == "" { return r#"{"ok":true,"connected":false}"# }
+    else if !imported && action != "migrate" { fail Failure {message:"Invalid account action"} }
+    let profile = "{}"
+    if token != "" {
+        let data = request(Request {method:"GET",url:"https://core.aquavoice.com/users/profile/"},token)?
+        if text(parse(data)?,"email").trim() == "" { fail Failure {message:"Invalid Aqua account profile"} }
+        profile = jq(data,r#"{email,name:(.name//""),plan:(.plan_type//.subscription.plan_type//""),validatedAt:(now|todateiso8601)}"#)?
+    } else if !imported { fail Failure {message:"Sign in to Aqua Voice first"} }
+    if imported {
+        if Desktop.op("create",path("settings"),jq(source,"del(.token)")?) < 0 {
+            fail Failure {message:"Import will not overwrite existing settings"}
+        }
+    }
+    if token != "" {
+        if action != "refresh" {
+            let _ = run("secret-tool store '--label=Aqua Voice' service aqua-voice account default",token)?
+            lock("settings")?
+            save("settings",jq(load("settings")?,"del(.token)")?)?
+        }
+        save("account",profile)?
+        if !imported && action != "refresh" { restart()? }
+    }
+    "{\"ok\":true,\"connected\":${token != ""},\"imported\":$imported,\"account\":$profile}"
+}
+
+priv fn public_settings() -> str needs { Desktop } fails { Failure } {
+    let languages = r#"[{"value":"auto","label":"Auto-detect"},{"value":"ar","label":"Arabic"},{"value":"be","label":"Belarusian"},{"value":"bn","label":"Bangla"},{"value":"bg","label":"Bulgarian"},{"value":"yue","label":"Chinese (Cantonese)"},{"value":"ca","label":"Catalan"},{"value":"hr","label":"Croatian"},{"value":"cs","label":"Czech"},{"value":"da","label":"Danish"},{"value":"nl","label":"Dutch"},{"value":"en","label":"English"},{"value":"et","label":"Estonian"},{"value":"fi","label":"Finnish"},{"value":"fr","label":"French"},{"value":"gl","label":"Galician"},{"value":"de","label":"German"},{"value":"el","label":"Greek"},{"value":"he","label":"Hebrew"},{"value":"hi","label":"Hindi"},{"value":"hu","label":"Hungarian"},{"value":"id","label":"Indonesian"},{"value":"ga","label":"Irish"},{"value":"it","label":"Italian"},{"value":"ja","label":"Japanese"},{"value":"ko","label":"Korean"},{"value":"lv","label":"Latvian"},{"value":"lt","label":"Lithuanian"},{"value":"ms","label":"Malay"},{"value":"mt","label":"Maltese"},{"value":"cmn","label":"Chinese (Mandarin)"},{"value":"mr","label":"Marathi"},{"value":"mn","label":"Mongolian"},{"value":"no","label":"Norwegian"},{"value":"fa","label":"Persian"},{"value":"pl","label":"Polish"},{"value":"pt","label":"Portuguese"},{"value":"ro","label":"Romanian"},{"value":"ru","label":"Russian"},{"value":"sl","label":"Slovenian"},{"value":"es","label":"Spanish"},{"value":"sw","label":"Swahili"},{"value":"sv","label":"Swedish"},{"value":"ta","label":"Tamil"},{"value":"th","label":"Thai"},{"value":"tr","label":"Turkish"},{"value":"uk","label":"Ukrainian"},{"value":"ur","label":"Urdu"},{"value":"vi","label":"Vietnamese"},{"value":"cy","label":"Welsh"},{"value":"yi","label":"Yiddish"}]"#
+    let config = load("settings")?
+    jq("[$config,$languages]",r#".[1] as $langs | .[0] |
+      {microphoneTarget:(.microphoneTarget//""),language:(.language//"en"),supportedLanguages:$langs,
+       savedLanguages:(.savedLanguages//["en"]),transcriptionModel:(.transcriptionModel//"avalon-v1.1"),
+       streamingMode:(.streamingMode//"never"),privacyMode:(.privacyMode==true),skipLlm:(.skipLlm==true),
+       casualMessaging:(.casualMessaging==true),dictionary:([.dictionary[]? | strings | select(test("\\S"))][:800]),
+       replacements:(.replacements//[]),customInstructions:(.customInstructions//""),
+       customizationSyncedAt:(._aquaOmarchyCustomizationSyncedAt//""),wordCount:(.wordCount//0)}
+       | .dictionaryCount=(.dictionary|length) | .replacementCount=(.replacements|length)
+       | .customInstructionsConfigured=(.customInstructions|test("\\S"))"#)?
+}
+priv fn change(action: str, key: str, value: str) needs { Desktop } fails { Failure } {
+    lock("settings")?
+    let cfg = load("settings")?
+    let update = ""
+    if key == "privacyMode" || key == "skipLlm" || key == "casualMessaging" {
+        let flag = if action == "toggle" { !yes(parse(cfg)?,key) } else { value == "true" }
+        if action != "toggle" && value != "true" && value != "false" { fail Failure {message:"Expected a boolean"} }
+        update = "{${quote(key)}:$flag}"
+    } else if action == "set" && key == "microphoneTarget" && value.len() <= 512 && !value.contains("\n") && !value.contains("\r") {
+        update = "{\"microphoneTarget\":${quote(value)}}"
+    } else if action == "set" && key == "language" {
+        let choices = field(parse(public_settings()?)?,"supportedLanguages")
+        for i in 0..choices.len() {
+            if text(choices.at(i) ?? .Null,"value") == value { update = "{\"language\":${quote(value)}}" }
+        }
+    }
+    if update == "" { fail Failure {message:"Unsupported Aqua setting or value"} }
+    save("settings",jq("[$cfg,$update]",r#".[1] as $p | .[0]+$p | if $p.language then .savedLanguages=((.savedLanguages//[])+[$p.language]|unique) else . end"#)?)?
+}
+priv fn mutation(action: str, input: str) -> str needs { Desktop } fails { Failure } {
+    if action == "dictionary-add" || action == "dictionary-remove" {
+        let word = input.trim()
+        let count: u64 = 0
+        for c in word.chars() { count += 1 }
+        if count == 0 || count > 100 || word.contains("\n") || word.contains("\r") {
+            fail Failure {message:"Use a word or phrase of 1 to 100 characters on one line"}
+        }
+        let kind = action.replace("-","_")
+        return "{\"operation\":{\"type\":${quote(kind)},\"word\":${quote(word)}}}"
+    }
+    if action != "customize" { return "" }
+    jq(input,r#"def clean: strings | gsub("^\\s+|\\s+$";"") | select(length>0);
+      if .type=="custom_instructions" then {customizations:{customInstructions:(.text|strings|select(utf8bytelength<=100000))}}
+      elif .type=="replacement_remove" then {operation:{type,from:(.from|clean)}}
+      elif .type=="replacement_upsert" then
+        {operation:({type,replacement:(.replacement |
+          {from:(.from|clean),to:(.to|clean)} +
+          (if has("preserveCase") then {preserveCase:(.preserveCase|booleans)} else {} end) +
+          (if has("neverAddPunctuation") then {neverAddPunctuation:(.neverAddPunctuation|booleans)} else {} end))} +
+          (if .oldFrom and .oldFrom!="" then {oldFrom:(.oldFrom|clean)} else {} end))}
+      else empty end"#)?
+}
+priv fn sync_settings(action: str, input: str) needs { Desktop } fails { Failure } {
+    let url = "https://core.aquavoice.com/users/transcript-customizations/"
+    let token = credential()
+    if token == "" && (action == "sync" || action == "probe-customizations") { return }
+    if action == "probe-customizations" {
+        let header = request(Request {method:"HEAD",url:url.clone()},token)?
+        let rev = std.num.parse_u64(header) ?? 0
+        let saved = field(parse(load("settings")?)?,"_aquaOmarchyCustomizationRevision")
+        if header == "" || (saved.is_number() && rev <= (saved.as_u64() ?? 0)) { return }
+    }
+    let body = mutation(action,input)?
+    let method = if body == "" { "GET" } else { "POST" }
+    let doc = request(Request {method:method.clone(),url:url.clone(),body:body.clone()},token)?
+    lock("settings")?
+    let old = load("settings")?
+    let updated = jq("[$old,$doc]",r#".[0] as $old | .[1].revision as $rev | (.[1].customizations//.[1]) as $new |
+      select(($new.dictionary|type)=="array" and ($new.replacements|type)=="array" and ($new.customInstructions|type)=="string") |
+      if ($old._aquaOmarchyCustomizationRevision|type)=="number" and (($rev|type)!="number" or $rev<$old._aquaOmarchyCustomizationRevision)
+      then $old else $old+{dictionary:([$new.dictionary[]|strings|select(test("\\S"))][:800]),replacements:$new.replacements,
+      customInstructions:$new.customInstructions,_aquaOmarchyCustomizationSyncedAt:(now|todateiso8601)}
+      + (if ($rev|type)=="number" then {_aquaOmarchyCustomizationRevision:$rev} else {} end) end"#)?
+    save("settings",updated)?
+}
+
+priv fn history() -> str needs { Desktop } fails { Failure } {
+    jq(load("history")?,r#"[.[]|select((.text|type)=="string")][:20]"#)?
+}
+priv fn update_history(action: str, input: str) -> str needs { Desktop } fails { Failure } {
+    lock("history")?
+    let entries = "[]"
+    if action == "save" {
+        entries = history()?
+        if yes(parse(load("settings")?)?,"privacyMode") { return entries }
+        let id = op("uuid","","")?
+        let date = op("date","","")?
+        entries = jq("[$input,$entries,${quote(id)},${quote(date)}]",r#"[.[0]+{id:.[2],createdAt:.[3]}]+.[1] | .[:20]"#)?
+    }
+    save("history",entries)?
+    entries
+}
+
+priv fn devices() -> str needs { Desktop } fails { Failure } {
+    let data = run("timeout 3 pw-dump","")?
+    jq(data,r#"[{value:"",label:"System default"}]+([.[]|select(.type=="PipeWire:Interface:Node")|.info.props|
+      select(."media.class"=="Audio/Source" and (."node.name"|type)=="string")|
+      {value:."node.name",label:(."node.description"//."node.nick"//."node.name")}]|unique_by(.value))"#)?
+}
+priv fn window() -> std.json.Value needs { Desktop } {
+    let data = run("timeout 2 hyprctl activewindow -j","") ?? ""
+    let obj = parse(data) ?? .Null
+    let app = text(obj,"class")
+    if app == "" || app == "aqua-voice" || !text(obj,"address").starts_with("0x") { return .Null }
+    obj
+}
+priv fn terminal(obj: std.json.Value) -> bool {
+    let app = std.text.lower(text(obj,"class"))
+    for name in ["ghostty","foot","kitty","alacritty"] {
+        if app == name || app.ends_with(".$name") { return true }
+    }
+    if app.contains("wezterm") || app.contains("org.gnome.terminal") || app.contains("konsole") { return true }
+    let tags = field(obj,"tags")
+    for i in 0..tags.len() {
+        let tag = tags.at(i) ?? .Null
+        let value = tag.as_str() ?? ""
+        if value == "terminal" || value == "terminal*" { return true }
+    }
+    false
+}
+priv fn begin() -> str needs { Desktop } fails { Failure } {
+    let cfg = load("settings")?
+    let target = window()
+    let app = quote(text(target,"class"))
+    let token = quote(credential())
+    let start = jq(cfg,r#"{type:"start",language_code:(.language//"en"),sample_rate:16000,channel_count:1,
+        microphone:(if (.microphoneTarget//"")=="" then "PipeWire default" else .microphoneTarget end),
+        is_trial:false,transcription_model:(.transcriptionModel//"avalon-v1.1"),privacy_mode:(.privacyMode==true),
+        skip_llm:(.skipLlm==true),casual_messaging:(.casualMessaging==true),streaming:true,audio_format:"pcm_s16le",
+        metadata:{client:"linux",location:"omarchy",version:"1.1.0",activation_mode:"hands_free",dictation_experience:"real_time"}}
+        + (if .fastLLMModel then {fast_llm_model:.fastLLMModel} else {} end)"#)?
+    let payload = jq("[$start,$app]",".[0]+{context:{app:.[1]}}")?
+    let mic = quote(text(parse(cfg)?,"microphoneTarget"))
+    "{\"token\":$token,\"microphoneTarget\":$mic,\"target\":$app,\"terminal\":${terminal(target)},\"start\":$payload}"
+}
+priv fn paste(input: str) -> str needs { Desktop } fails { Failure } {
+    let data = parse(input)?
+    let value = text(data,"text")
+    if value == "" { return "No text returned" }
+    let target = window()
+    if Desktop.op("run","wl-copy --type text/plain;charset=utf-8",value)<0 { return "Text ready in Aqua" }
+    if yes(data,"copy") || target.is_null() { return "Copied" }
+    Desktop.sleep(100)
+    if text(target,"address") != text(window(),"address") { return "Copied" }
+    let term = terminal(target)
+    let mods = if term { "SHIFT" } else { "CTRL" }
+    let key = if term { "Insert" } else { "V" }
+    let cmd = "hyprctl dispatch 'hl.dsp.send_key_state({ mods = \"$mods\", key = \"$key\", state = "
+    if Desktop.op("run","${cmd}\"down\" })'","")==0 {
+        Desktop.sleep(50)
+        if Desktop.op("run","${cmd}\"up\" })'","")==0 { return "Pasted" }
+    }
+    let fallback = if term { "wtype -M shift -k Insert -m shift -p VoidSymbol" } else { "wtype -M ctrl -k v -m ctrl -p VoidSymbol" }
+    if Desktop.op("run",fallback,"")==0 { "Pasted" } else { "Copied" }
+}
+priv fn wav(pcm: [u8]) -> std.bytes.Bytes {
+    let out = std.bytes.Bytes.with_capacity(44+pcm.len())
+    out.push_str("RIFF")
+    out.push_u32_le((36+pcm.len()).to_u32())
+    out.push_str("WAVEfmt ")
+    out.push_u32_le(16)
+    out.push_u16_le(1)
+    out.push_u16_le(1)
+    out.push_u32_le(16000)
+    out.push_u32_le(32000)
+    out.push_u16_le(2)
+    out.push_u16_le(16)
+    out.push_str("data")
+    out.push_u32_le(pcm.len().to_u32())
+    out.push_bytes(pcm)
+    out
+}
+priv fn recovery(data: [u8]) -> str needs { Desktop, IO } fails { Failure } {
+    let end: u64 = 0
+    while end < data.len() && data[end] != 10 { end += 1 }
+    if end == data.len() { fail Failure {message:"Missing recovery header"} }
+    let meta = std.json.Value.parse_bytes(data[0..end]) ?? .Null
+    let session = field(meta,"sessionId")
+    let id = if session.is_null() { "" } else { session.as_str() ?? session.encode() }
+    for c in id.chars() { if c<48 || c>57 { fail Failure {message:"Invalid session"} } }
+    let token = credential()
+    let base = "https://realtime.aquavoice.com"
+    if yes(meta,"stopSent") {
+        if id == "" { fail Failure {message:"Missing original session"} }
+        let until = IO.now()+90000
+        while IO.now()<until {
+            let size = Desktop.http("GET","$base/session-recovery/$id",token,"","","")
+            if size == -2 { fail Failure {message:"Sign in to recover dictation"} }
+            let reply = parse(take_output(size) ?? "") ?? .Null
+            if text(reply,"state") == "empty" { return "" }
+            if text(reply,"state") == "ready" && field(reply,"text").is_str() { return text(reply,"text") }
+            Desktop.sleep(1000)
+        }
+    } else {
+        let audio = wav(data[end+1..data.len()])
+        let lang = text(meta,"language")
+        let result = take_output(Desktop.http("POST","$base/retranscribe",token,audio.view_of(),if lang=="" { "en" } else { lang.clone() },id))?
+        let response = parse(result)?
+        if yes(response,"success") && field(response,"transcription").is_str() { return text(response,"transcription") }
+    }
+    fail Failure {message:"Could not recover recording"}
+}
+priv fn report(input: str) needs { Desktop } fails { Failure } {
+    let meta = parse(input)?
+    let length: u64 = 0
+    let content = text(meta,"text")
+    for c in content.chars() { length += if c>65535 { 2 } else { 1 } }
+    let session = field(meta,"sessionId").encode()
+    let kind = quote(text(meta,"type"))
+    let _ = request(Request {method:"POST",url:"https://core.aquavoice.com/recovery-outcome/",body:
+        "{\"session_id\":$session,\"recovery_type\":$kind,\"inserted_text_length\":$length}"},credential())?
+}
+
+priv fn keyboard() -> str needs { Desktop } {
+    run("timeout 2 hyprctl getoption input:kb_options","") ?? ""
+}
+priv fn hotkey_config() -> str needs { Desktop } fails { Failure } {
+    let cfg = load("hotkey")?
+    let value = parse(cfg)?
+    if num(value,"keyCode")<1 || num(value,"keyCode")>255 {
+        return r#"{"version":1,"keyCode":193,"keyName":"F23","modifiers":["SHIFT","SUPER"],"display":"Shift+Super+F23","hyprChord":"SHIFT + SUPER + code:201"}"#
+    }
+    jq(cfg,r#". as $h | .modifiers=(["CTRL","ALT","SHIFT","SUPER"]|map(select(. as $m | $h.modifiers|index($m)))) |
+       .hyprChord=((.modifiers+["code:"+((.keyCode+8)|tostring)])|join(" + ")) |
+       .display=(((.modifiers|map(.[0:1]+(.[1:]|ascii_downcase)))+[.keyName])|join("+"))"#)?
+}
+priv fn binding(source: str, chord: str) -> str {
+    let head = "-- BEGIN AQUA VOICE HOTKEY (managed)"
+    let tail = "-- END AQUA VOICE HOTKEY (managed)"
+    let block = "$head\nhl.unbind(\"$chord\")\no.bind(\"$chord\", \"Swallow Aqua dictation hotkey\", \"true\")\n$tail"
+    let start = source.find(head) ?? source.len()
+    let end = source.find(tail) ?? source.len()
+    if start < end && end < source.len() {
+        return "${source[0..start]}$block${source[end+tail.len()..source.len()]}"
+    }
+    let lines = source.split("\n")
+    let result: Vec<str> = []
+    let found = false
+    for line in lines {
+        if line.contains("Swallow Aqua dictation hotkey") {
+            if result.len()>0 && result[result.len()-1].contains("hl.unbind") { let _ = result.pop() ?? "" }
+            result.push(block.clone())
+            found = true
+        } else { result.push(line.clone()) }
+    }
+    if found { std.text.join(result,"\n") } else { "$source\n$block\n" }
+}
+priv fn configure_key(capture: bool) -> str needs { Desktop } fails { Failure } {
+    let file = path("hypr_bindings")
+    let source = op("read",file,"")?
+    let old = hotkey_config()?
+    let cfg = old.clone()
+    if capture {
+        let raw = run("./aqua-hotkey-capture","")?
+        let obj = parse(raw)?
+        if !yes(obj,"ok") { return raw }
+        let options = keyboard()
+        let codes = field(obj,"rawModifiers")
+        let held: Set<u64> = Set.new()
+        for i in 0..codes.len() { let _ = held.insert((codes.at(i) ?? .Null).as_u64() ?? 0) }
+        let swap = options.contains("altwin:swap_alt_win")
+        let alt = held.contains(56) || held.contains(100)
+        let win = held.contains(125) || held.contains(126)
+        let mods: Vec<str> = []
+        if held.contains(29) || held.contains(97) || (options.contains("ctrl:nocaps") && held.contains(58)) { mods.push("CTRL") }
+        if (swap && win) || (!swap && alt) { mods.push("ALT") }
+        if held.contains(42) || held.contains(54) { mods.push("SHIFT") }
+        if (swap && alt) || (!swap && win) { mods.push("SUPER") }
+        let code = num(obj,"keyCode")
+        if code<1 || code>255 || (mods.len()==0 && (code<183 || code>194)) { fail Failure {message:"Use a modifier for ordinary keys"} }
+        let name = quote(text(obj,"keyName"))
+        cfg = "{\"version\":1,\"keyCode\":$code,\"keyName\":$name,\"modifiers\":${std.json.encode(mods)}}"
+    }
+    if op("exists","$file.aqua-voice.bak","")? == "no" { let _ = op("create","$file.aqua-voice.bak",source)? }
+    save("hotkey",cfg)?
+    let normalized = hotkey_config()?
+    let updated = binding(source,text(parse(normalized)?,"hyprChord"))
+    if Desktop.op("write",file,updated)<0 || Desktop.op("run","hyprctl reload","")<0 ||
+        (run("hyprctl configerrors","") ?? "error").trim() != "" {
+        save("hotkey",old)?
+        let _ = op("write",file,source)?
+        let _ = Desktop.op("run","hyprctl reload","")
+        fail Failure {message:"Hyprland rejected the shortcut. Restored previous configuration."}
+    }
+    "{\"ok\":true,\"hotkey\":$normalized}"
+}
+priv fn hotkey(action: str) -> str needs { Desktop } fails { Failure } {
+    if action == "status" { return "{\"ok\":true,\"hotkey\":${hotkey_config()?}}" }
+    if action == "ensure" { return configure_key(false)? }
+    if action != "capture" { fail Failure {message:"Unknown shortcut command"} }
+    let active = Desktop.op("run","systemctl --user is-active --quiet aqua-voice.service","")==0
+    if active { let _ = run("systemctl --user stop aqua-voice.service","")? }
+    defer { if active { let _ = Desktop.op("run","systemctl --user start aqua-voice.service","") } }
+    configure_key(true)?
+}
+priv fn snapshot() -> str needs { Desktop } fails { Failure } {
+    let opts = keyboard()
+    let swap = opts.contains("altwin:swap_alt_win")
+    let caps = opts.contains("ctrl:nocaps")
+    let present = credential() != ""
+    "{\"settings\":${public_settings()?},\"history\":${history()?},\"account\":${account()?},\"hotkey\":${hotkey_config()?},\"tokenPresent\":$present,\"swap\":$swap,\"caps\":$caps}"
+}
+
+priv fn utility(args: Vec<str>) -> str needs { Desktop, IO, std.sys.Stdio } fails { Failure } {
+    let group = args[0]
+    let action = args.get_cloned(1) ?? "status"
+    if group == "--worker" && Desktop.worker()==0 { fail Failure {message:"Private service operation"} }
+    let input = std.bytes.Bytes.new()
+    if action == "callback-stdin" || action == "customize" || action.starts_with("dictionary-") || group == "--worker" {
+        while (std.sys.Stdio.read_in(mut input) ?? 0)>0 {
+            if input.len()>210000000 { fail Failure {message:"Input too large"} }
+        }
+    }
+    if group == "--worker" && action == "recover" {
+        return "{\"text\":${quote(recovery(input.view_of())?)}}"
+    }
+    let data = input.to_str() ?? ""
+    if group == "--auth" { return auth(action,data)? }
+    if group == "--hotkey" { return hotkey(action)? }
+    if group == "--settings" {
+        if action == "set" || action == "toggle" {
+            change(action,args.get_cloned(2) ?? "",args.get_cloned(3) ?? "")?
+        } else if action == "clear-history" { let _ = update_history("clear","")? }
+        else if action == "customize" || action == "dictionary-add" || action == "dictionary-remove" || action == "probe-customizations" || action == "sync-customizations" {
+            sync_settings(action,data)?
+        } else if action != "status" { fail Failure {message:"Invalid settings command"} }
+        return "{\"ok\":true,\"settings\":${public_settings()?},\"history\":${history()?}}"
+    }
+    if group == "--worker" {
+        if action == "devices" { return devices()? }
+        if action == "snapshot" { return snapshot()? }
+        if action == "begin" { return begin()? }
+        if action == "deliver" { return "{\"label\":${quote(paste(data)?)}}" }
+        if action == "save" || action == "clear" { return update_history(action,data)? }
+        if action == "report" { report(data)?; return "true" }
+        if action == "sync" { sync_settings("sync","")?; return "true" }
+    }
+    fail Failure {message:"Unknown Aqua command"}
+}
+
+test "managed binding replacement is idempotent" {
+    let once = binding("-- user settings\n","SHIFT + code:201")
+    assert binding(once,"SHIFT + code:201")==once
+}
+test "WAV uses PCM16 with a 44 byte header" {
+    let data = wav("ab")
+    assert data.len()==46 && data.view_of()[40]==2 && data.view_of()[44]==97
+}
